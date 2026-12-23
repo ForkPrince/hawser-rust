@@ -6,6 +6,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -91,6 +92,17 @@ impl BufferedStream {
     }
     pub fn into_inner(self) -> (BoxStream, Vec<u8>) {
         (self.inner, self.buf[self.pos..].to_vec())
+    }
+    /// Put bytes back in front of the buffered leftover (pool return).
+    pub fn prepend(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut buf = Vec::with_capacity(bytes.len() + (self.buf.len() - self.pos));
+        buf.extend_from_slice(bytes);
+        buf.extend_from_slice(&self.buf[self.pos..]);
+        self.buf = buf;
+        self.pos = 0;
     }
 
     /// Read until the end of an HTTP head (`\r\n\r\n` or `\n\n`), returning
@@ -382,22 +394,59 @@ pub fn response_body_kind(method: &str, head: &ResponseHead) -> BodyKind {
 }
 
 /// Buffered async reader with pushback, used inside BodyReader.
+/// The `Stream` variant keeps the connection recoverable so a fully-read
+/// response body can return it to the Docker connection pool (Go's
+/// http.Transport idle-connection reuse).
 pub struct BufferedReader {
-    inner: Pin<Box<dyn AsyncRead + Send>>,
+    inner: ReaderInner,
     buf: Vec<u8>,
     pos: usize,
+}
+
+enum ReaderInner {
+    Generic(Pin<Box<dyn AsyncRead + Send>>),
+    Stream(BufferedStream),
 }
 
 impl BufferedReader {
     pub fn new<R: AsyncRead + Send + 'static>(inner: R) -> Self {
         BufferedReader {
-            inner: Box::pin(inner),
+            inner: ReaderInner::Generic(Box::pin(inner)),
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+    pub fn from_stream(stream: BufferedStream) -> Self {
+        BufferedReader {
+            inner: ReaderInner::Stream(stream),
             buf: Vec::new(),
             pos: 0,
         }
     }
     pub fn buffered(&self) -> &[u8] {
         &self.buf[self.pos..]
+    }
+    /// Recover the underlying connection, if this reader wraps one.
+    /// Any outer-buffered leftover is prepended back onto it.
+    pub fn into_stream(self) -> Option<BufferedStream> {
+        match self.inner {
+            ReaderInner::Stream(mut stream) => {
+                let leftover: Vec<u8> = self.buf[self.pos..].to_vec();
+                stream.prepend(&leftover);
+                Some(stream)
+            }
+            ReaderInner::Generic(_) => None,
+        }
+    }
+    fn poll_read_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.inner {
+            ReaderInner::Generic(r) => r.as_mut().poll_read(cx, out),
+            ReaderInner::Stream(s) => Pin::new(s).poll_read(cx, out),
+        }
     }
 }
 
@@ -418,18 +467,43 @@ impl AsyncRead for BufferedReader {
             }
             return Poll::Ready(Ok(()));
         }
-        self.inner.as_mut().poll_read(cx, out)
+        self.poll_read_inner(cx, out)
     }
 }
 
+/// Idle Docker connections available for reuse (Go Transport:
+/// MaxIdleConnsPerHost=100).
+pub type ConnPool = Arc<Mutex<Vec<BufferedStream>>>;
+pub const MAX_IDLE_CONNS: usize = 100;
+
 /// Async reader over an HTTP body with chunked/length/close framing.
 pub struct BodyReader {
-    conn: BufferedReader,
+    conn: Option<BufferedReader>,
     kind: BodyKind,
     remaining: u64,
     chunk_remaining: u64,
     state: ChunkState,
     done: bool,
+    /// Return the connection here on drop when the body was read to a
+    /// clean end and the response allows keep-alive.
+    pool: Option<ConnPool>,
+}
+
+impl Drop for BodyReader {
+    fn drop(&mut self) {
+        if !self.done {
+            return;
+        }
+        if let (Some(pool), Some(conn)) = (self.pool.take(), self.conn.take()) {
+            if let Some(stream) = conn.into_stream() {
+                if let Ok(mut idle) = pool.lock() {
+                    if idle.len() < MAX_IDLE_CONNS {
+                        idle.push(stream);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -441,25 +515,42 @@ enum ChunkState {
 
 impl BodyReader {
     pub fn new(conn: BufferedStream, kind: BodyKind) -> Self {
-        Self::new_reader(conn, kind)
+        Self::with_reader(BufferedReader::from_stream(conn), kind)
     }
 
     pub fn new_reader<R: AsyncRead + Send + 'static>(reader: R, kind: BodyKind) -> Self {
+        Self::with_reader(BufferedReader::new(reader), kind)
+    }
+
+    fn with_reader(conn: BufferedReader, kind: BodyKind) -> Self {
         let remaining = match kind {
             BodyKind::Length(n) => n,
             _ => 0,
         };
         BodyReader {
-            conn: BufferedReader::new(reader),
+            conn: Some(conn),
             kind,
             remaining,
             chunk_remaining: 0,
             state: ChunkState::Size,
             done: kind == BodyKind::Empty || (kind == BodyKind::Length(0)),
+            pool: None,
         }
     }
-    pub fn into_reader(self) -> BufferedReader {
-        self.conn
+
+    /// Mark this body poolable: on drop after a clean EOF the connection
+    /// returns to `pool` instead of closing.
+    pub fn set_pool(&mut self, pool: ConnPool) {
+        self.pool = Some(pool);
+    }
+
+    fn conn(&mut self) -> &mut BufferedReader {
+        self.conn.as_mut().expect("body reader connection present")
+    }
+
+    pub fn into_reader(mut self) -> BufferedReader {
+        self.pool = None;
+        self.conn.take().expect("body reader connection present")
     }
     pub fn kind(&self) -> BodyKind {
         self.kind
@@ -519,7 +610,7 @@ impl AsyncRead for BodyReader {
                 let cap = (self.remaining as usize).min(out.remaining());
                 let mut limited = out.take(cap);
                 let before = limited.filled().len();
-                match Pin::new(&mut self.conn).poll_read(cx, &mut limited) {
+                match Pin::new(self.conn()).poll_read(cx, &mut limited) {
                     Poll::Ready(Ok(())) => {
                         let n = limited.filled().len() - before;
                         // SAFETY: `limited` borrowed `out`; advance the parent.
@@ -543,7 +634,7 @@ impl AsyncRead for BodyReader {
                     other => other,
                 }
             }
-            BodyKind::UntilClose => match Pin::new(&mut self.conn).poll_read(cx, out) {
+            BodyKind::UntilClose => match Pin::new(self.conn()).poll_read(cx, out) {
                 Poll::Ready(Ok(())) => {
                     if out.filled().is_empty() {
                         self.done = true;
@@ -596,7 +687,7 @@ impl BodyReader {
                     let cap = (self.chunk_remaining as usize).min(out.remaining());
                     let mut limited = out.take(cap);
                     let before = limited.filled().len();
-                    match Pin::new(&mut self.conn).poll_read(cx, &mut limited) {
+                    match Pin::new(self.conn()).poll_read(cx, &mut limited) {
                         Poll::Ready(Ok(())) => {
                             let n = limited.filled().len() - before;
                             unsafe { out.assume_init(n) };
@@ -632,7 +723,8 @@ impl BodyReader {
     /// Returns Pending if more data is needed (buffering partial lines).
     fn conn_line(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<String>> {
         loop {
-            let buffered = self.conn.buffered();
+            let buffered: Vec<u8> = self.conn().buffered().to_vec();
+            let buffered = &buffered[..];
             if let Some(idx) = buffered.iter().position(|&b| b == b'\n') {
                 let line = String::from_utf8_lossy(&buffered[..idx])
                     .trim_end_matches('\r')
@@ -640,7 +732,7 @@ impl BodyReader {
                 // Consume idx+1 bytes via a scratch read.
                 let mut scratch = vec![0u8; idx + 1];
                 let mut rb = ReadBuf::new(&mut scratch);
-                match Pin::new(&mut self.conn).poll_read(cx, &mut rb) {
+                match Pin::new(self.conn()).poll_read(cx, &mut rb) {
                     Poll::Ready(Ok(())) => return Poll::Ready(Ok(line)),
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
@@ -654,7 +746,7 @@ impl BodyReader {
             // stored in `buf` directly.
             let mut tmp = [0u8; 4096];
             let mut rb = ReadBuf::new(&mut tmp);
-            match self.conn.inner.as_mut().poll_read(cx, &mut rb) {
+            match self.conn().poll_read_inner(cx, &mut rb) {
                 Poll::Ready(Ok(())) => {
                     let filled = rb.filled();
                     if filled.is_empty() {
@@ -663,7 +755,7 @@ impl BodyReader {
                             "unexpected EOF",
                         )));
                     }
-                    self.conn.buf.extend_from_slice(filled);
+                    self.conn().buf.extend_from_slice(filled);
                 }
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -672,10 +764,10 @@ impl BodyReader {
     }
 
     fn conn_exact(&mut self, cx: &mut Context<'_>, n: usize) -> Poll<io::Result<()>> {
-        while self.conn.buffered().len() < n {
+        while self.conn().buffered().len() < n {
             let mut tmp = [0u8; 4096];
             let mut rb = ReadBuf::new(&mut tmp);
-            match self.conn.inner.as_mut().poll_read(cx, &mut rb) {
+            match self.conn().poll_read_inner(cx, &mut rb) {
                 Poll::Ready(Ok(())) => {
                     let filled = rb.filled();
                     if filled.is_empty() {
@@ -684,7 +776,7 @@ impl BodyReader {
                             "unexpected EOF",
                         )));
                     }
-                    self.conn.buf.extend_from_slice(filled);
+                    self.conn().buf.extend_from_slice(filled);
                 }
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -692,7 +784,7 @@ impl BodyReader {
         }
         let mut scratch = vec![0u8; n];
         let mut rb = ReadBuf::new(&mut scratch);
-        match Pin::new(&mut self.conn).poll_read(cx, &mut rb) {
+        match Pin::new(self.conn()).poll_read(cx, &mut rb) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
@@ -800,16 +892,27 @@ pub enum RequestBody {
     Stream(Pin<Box<dyn AsyncRead + Send>>, Option<u64>),
 }
 
+pub fn response_keep_alive(resp: &ResponseHead) -> bool {
+    let conn = header_get(&resp.headers, "Connection").unwrap_or("");
+    if conn.eq_ignore_ascii_case("close") {
+        return false;
+    }
+    if resp.version == "HTTP/1.0" {
+        return conn.eq_ignore_ascii_case("keep-alive");
+    }
+    true
+}
+
 /// Send an HTTP request and read the response head, skipping interim
 /// 1xx responses (except 101). Caller owns timeout/cancellation.
 pub async fn send_request(
-    conn: BoxStream,
+    mut conn: BufferedStream,
     method: &str,
     uri: &str,
     headers: &Headers,
     body: RequestBody,
+    pool: Option<ConnPool>,
 ) -> io::Result<(ResponseHead, BodyReader)> {
-    let mut conn = BufferedStream::new(conn);
     let mut hdrs = headers.clone();
     // Framing headers are owned here.
     hdrs.retain(|(k, _)| {
@@ -858,7 +961,13 @@ pub async fn send_request(
             continue;
         }
         let kind = response_body_kind(method, &resp);
-        return Ok((resp, BodyReader::new(conn, kind)));
+        let mut body = BodyReader::new(conn, kind);
+        if let Some(pool) = pool {
+            if kind != BodyKind::UntilClose && response_keep_alive(&resp) {
+                body.set_pool(pool);
+            }
+        }
+        return Ok((resp, body));
     }
 }
 
@@ -868,7 +977,7 @@ pub async fn copy_chunked(
     body: &mut BodyReader,
     w: &mut (impl AsyncWrite + Unpin),
 ) -> io::Result<u64> {
-    let mut buf = crate::pool::get_buffer();
+    let mut buf = vec![0u8; 32768];
     let mut total = 0u64;
     let result = async {
         loop {
@@ -887,7 +996,6 @@ pub async fn copy_chunked(
         Ok::<u64, io::Error>(total)
     }
     .await;
-    crate::pool::put_buffer(buf);
     result
 }
 
@@ -897,7 +1005,7 @@ pub async fn copy_raw(
     w: &mut (impl AsyncWrite + Unpin),
     flush_each: bool,
 ) -> io::Result<u64> {
-    let mut buf = crate::pool::get_buffer();
+    let mut buf = vec![0u8; 32768];
     let mut total = 0u64;
     let result = async {
         loop {
@@ -915,7 +1023,6 @@ pub async fn copy_raw(
         Ok::<u64, io::Error>(total)
     }
     .await;
-    crate::pool::put_buffer(buf);
     result
 }
 
@@ -970,7 +1077,15 @@ mod tests {
         let body = RequestBody::Stream(Box::pin(io::Cursor::new(b"hello world".to_vec())), None);
         // send_request waits for a response; drive it concurrently.
         let client_task = tokio::spawn(async move {
-            let _ = send_request(Box::new(client), "POST", "/x", &headers, body).await;
+            let _ = send_request(
+                BufferedStream::new(Box::new(client)),
+                "POST",
+                "/x",
+                &headers,
+                body,
+                None,
+            )
+            .await;
         });
         let got = server_task.await.unwrap();
         assert_eq!(got, b"hello world");
@@ -991,11 +1106,12 @@ mod tests {
         let mut headers = Vec::new();
         header_add(&mut headers, "Host", "localhost");
         let (resp, mut body) = send_request(
-            Box::new(client),
+            BufferedStream::new(Box::new(client)),
             "GET",
             "/_ping",
             &headers,
             RequestBody::Empty,
+            None,
         )
         .await
         .unwrap();

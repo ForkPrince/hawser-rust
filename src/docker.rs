@@ -5,15 +5,15 @@
 pub mod compose;
 
 use crate::httpx::{
-    header_add, header_set, path_escape, send_request, BodyReader, BoxStream, Headers, RequestBody,
-    ResponseHead,
+    header_add, header_set, path_escape, send_request, BodyReader, BoxStream, BufferedStream,
+    ConnPool, Headers, RequestBody, ResponseHead,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -142,6 +142,10 @@ pub struct Client {
     socket_path: String,
     request_timeout: Duration,
     api_version: RwLock<String>,
+    /// Idle Docker connections for reuse, like Go's http.Transport
+    /// (MaxIdleConnsPerHost=100). A fresh unix-socket dial per request
+    /// measurably halved small-request throughput vs the Go agent.
+    pool: ConnPool,
 }
 
 impl Client {
@@ -183,6 +187,7 @@ impl Client {
             socket_path,
             request_timeout: Duration::from_secs(secs as u64),
             api_version: RwLock::new(DEFAULT_API_VERSION.to_string()),
+            pool: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -214,7 +219,10 @@ impl Client {
     }
 
     pub async fn ping(&self) -> Result<(), String> {
-        let (resp, _body) = self.request("GET", "/_ping", None, None).await?;
+        let (resp, mut body) = self.request("GET", "/_ping", None, None).await?;
+        // Drain so the connection can return to the pool (Go's transport
+        // does the same on Body.Close for small bodies).
+        let _ = read_body_timed(&mut body, self.request_timeout).await;
         if resp.status != 200 {
             return Err(format!("ping failed with status {}", resp.status));
         }
@@ -351,9 +359,22 @@ impl Client {
             header_add(&mut hdrs, "User-Agent", "Go-http-client/1.1");
         }
         let url = format!("http://localhost{uri}");
+        // Replayable bodies can retry once on a fresh connection when a
+        // pooled one turns out stale (daemon restarted / idle-closed),
+        // matching Go Transport behaviour. Streaming bodies cannot.
+        let replay: Option<RequestBody> = match &body {
+            RequestBody::Empty => Some(RequestBody::Empty),
+            RequestBody::Bytes(b) => Some(RequestBody::Bytes(b.clone())),
+            RequestBody::Stream(_, _) => None,
+        };
+        let pooled = self.pool.lock().ok().and_then(|mut idle| idle.pop());
+        let was_pooled = pooled.is_some();
         let fut = async {
-            let conn = self.endpoint.dial().await?;
-            send_request(conn, method, uri, &hdrs, body)
+            let conn = match pooled {
+                Some(c) => c,
+                None => BufferedStream::new(self.endpoint.dial().await?),
+            };
+            send_request(conn, method, uri, &hdrs, body, Some(self.pool.clone()))
                 .await
                 .map_err(|e| io_reason(&e))
         };
@@ -369,6 +390,32 @@ impl Client {
                 }
             },
             None => fut.await,
+        };
+        let result = match result {
+            Err(e) if was_pooled && replay.is_some() => {
+                let body = replay.expect("checked replayable");
+                let fut = async {
+                    let conn = BufferedStream::new(self.endpoint.dial().await?);
+                    send_request(conn, method, uri, &hdrs, body, Some(self.pool.clone()))
+                        .await
+                        .map_err(|e| io_reason(&e))
+                };
+                let _ = e;
+                match timeout {
+                    Some(t) => match tokio::time::timeout(t, fut).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            return Err(format!(
+                                "{} {:?}: context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+                                title_case_method(method),
+                                url
+                            ))
+                        }
+                    },
+                    None => fut.await,
+                }
+            }
+            other => other,
         };
         result.map_err(|e| format!("{} {:?}: {}", title_case_method(method), url, e))
     }

@@ -6,6 +6,7 @@ use hawser::config::Config;
 use hawser::docker::compose::ComposeClient;
 use hawser::docker::{Client, Endpoint};
 use hawser::server::{run_with_state, AuthRateLimiter, ServerState};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,6 +17,11 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 // ---------------------------------------------------------------------------
 
 fn fake_docker() -> (String, tokio::task::JoinHandle<()>) {
+    let (path, task, _count) = fake_docker_counted();
+    (path, task)
+}
+
+fn fake_docker_counted() -> (String, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
     let path = format!(
         "/tmp/hw-fake-docker-{}-{}.sock",
         std::process::id(),
@@ -26,12 +32,15 @@ fn fake_docker() -> (String, tokio::task::JoinHandle<()>) {
     );
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(handle_docker_conn(stream));
         }
     });
-    (path, task)
+    (path, task, count)
 }
 
 async fn read_head(stream: &mut UnixStream) -> (String, Vec<u8>) {
@@ -110,134 +119,145 @@ async fn read_body(stream: &mut UnixStream, head: &str, mut rest: Vec<u8>) -> Ve
 }
 
 async fn handle_docker_conn(mut stream: UnixStream) {
-    let (head, rest) = read_head(&mut stream).await;
-    let first = head.lines().next().unwrap_or("").to_string();
-    let mut parts = first.splitn(3, ' ');
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("").to_string();
-    let body = read_body(&mut stream, &head, rest).await;
+    // Keep-alive loop, like the real Docker daemon: pooled agent
+    // connections carry many requests.
+    loop {
+        let (head, rest) = read_head(&mut stream).await;
+        if head.is_empty() {
+            return;
+        }
+        let first = head.lines().next().unwrap_or("").to_string();
+        let mut parts = first.splitn(3, ' ');
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("").to_string();
+        let body = read_body(&mut stream, &head, rest).await;
 
-    let respond = |status: &str, content_type: &str, payload: &[u8]| {
-        format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
-            payload.len()
-        )
-        .into_bytes()
-        .into_iter()
-        .chain(payload.iter().copied())
-        .collect::<Vec<u8>>()
-    };
+        let respond = |status: &str, content_type: &str, payload: &[u8]| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(payload.iter().copied())
+            .collect::<Vec<u8>>()
+        };
 
-    if path == "/_ping" {
-        let _ = stream
-            .write_all(&respond("200 OK", "text/plain", b"OK"))
-            .await;
-    } else if path == "/version" {
-        let _ = stream
-            .write_all(&respond(
-                "200 OK",
-                "application/json",
-                br#"{"Version":"29.0.0","ApiVersion":"1.44","Os":"linux","Arch":"amd64"}"#,
-            ))
-            .await;
-    } else if path.ends_with("/info") {
-        let _ = stream
-            .write_all(&respond(
-                "200 OK",
-                "application/json",
-                br#"{"DockerRootDir":"/tmp"}"#,
-            ))
-            .await;
-    } else if path.contains("/containers/json") {
-        let _ = stream
-            .write_all(&respond(
-                "200 OK",
-                "application/json",
-                br#"[{"Id":"abc123","Names":["/web"],"Image":"nginx"}]"#,
-            ))
-            .await;
-    } else if path.contains("/containers/create") {
-        let payload = format!(
-            r#"{{"Id":"new123","echo":{}}}"#,
-            String::from_utf8_lossy(&body)
-        );
-        let _ = stream
-            .write_all(&respond(
-                "201 Created",
-                "application/json",
-                payload.as_bytes(),
-            ))
-            .await;
-    } else if path.contains("/logs") {
-        let _ = stream
+        if path == "/_ping" {
+            let _ = stream
+                .write_all(&respond("200 OK", "text/plain", b"OK"))
+                .await;
+        } else if path == "/version" {
+            let _ = stream
+                .write_all(&respond(
+                    "200 OK",
+                    "application/json",
+                    br#"{"Version":"29.0.0","ApiVersion":"1.44","Os":"linux","Arch":"amd64"}"#,
+                ))
+                .await;
+        } else if path.ends_with("/info") {
+            let _ = stream
+                .write_all(&respond(
+                    "200 OK",
+                    "application/json",
+                    br#"{"DockerRootDir":"/tmp"}"#,
+                ))
+                .await;
+        } else if path.contains("/containers/json") {
+            let _ = stream
+                .write_all(&respond(
+                    "200 OK",
+                    "application/json",
+                    br#"[{"Id":"abc123","Names":["/web"],"Image":"nginx"}]"#,
+                ))
+                .await;
+        } else if path.contains("/containers/create") {
+            let payload = format!(
+                r#"{{"Id":"new123","echo":{}}}"#,
+                String::from_utf8_lossy(&body)
+            );
+            let _ = stream
+                .write_all(&respond(
+                    "201 Created",
+                    "application/json",
+                    payload.as_bytes(),
+                ))
+                .await;
+        } else if path.contains("/logs") {
+            let _ = stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
             .await;
-        for line in ["log line one\n", "log line two\n"] {
+            for line in ["log line one\n", "log line two\n"] {
+                let _ = stream
+                    .write_all(format!("{:x}\r\n{}\r\n", line.len(), line).as_bytes())
+                    .await;
+                let _ = stream.flush().await;
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        } else if path.contains("/events") {
             let _ = stream
-                .write_all(format!("{:x}\r\n{}\r\n", line.len(), line).as_bytes())
-                .await;
-            let _ = stream.flush().await;
-        }
-        let _ = stream.write_all(b"0\r\n\r\n").await;
-    } else if path.contains("/events") {
-        let _ = stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
             .await;
-        let event = r#"{"Type":"container","Action":"start","Actor":{"ID":"abc123","Attributes":{"name":"web","image":"nginx"}},"time":1700000000,"timeNano":1700000000123456789}"#;
-        let _ = stream
-            .write_all(format!("{:x}\r\n{}\r\n", event.len(), event).as_bytes())
-            .await;
-        let _ = stream.flush().await;
-        // Keep the stream open until the client goes away.
-        let mut buf = [0u8; 1024];
-        let _ = stream.read(&mut buf).await;
-    } else if path.contains("/exec") && path.ends_with("/exec") && method == "POST" {
-        let _ = stream
-            .write_all(&respond(
-                "201 Created",
-                "application/json",
-                br#"{"Id":"exec1"}"#,
-            ))
-            .await;
-    } else if path.contains("/exec/") && path.contains("/start") {
-        let _ = stream
+            let event = r#"{"Type":"container","Action":"start","Actor":{"ID":"abc123","Attributes":{"name":"web","image":"nginx"}},"time":1700000000,"timeNano":1700000000123456789}"#;
+            let _ = stream
+                .write_all(format!("{:x}\r\n{}\r\n", event.len(), event).as_bytes())
+                .await;
+            let _ = stream.flush().await;
+            // Keep the stream open until the client goes away.
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+        } else if path.contains("/exec") && path.ends_with("/exec") && method == "POST" {
+            let _ = stream
+                .write_all(&respond(
+                    "201 Created",
+                    "application/json",
+                    br#"{"Id":"exec1"}"#,
+                ))
+                .await;
+        } else if path.contains("/exec/") && path.contains("/start") {
+            let _ = stream
             .write_all(b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nhello-exec\n")
             .await;
-        let _ = stream.flush().await;
-        // Echo input back.
-        let mut buf = [0u8; 4096];
-        loop {
-            match tokio::time::timeout(Duration::from_millis(700), stream.read(&mut buf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => {
-                    if stream.write_all(&buf[..n]).await.is_err() {
-                        break;
+            let _ = stream.flush().await;
+            // Echo input back.
+            let mut buf = [0u8; 4096];
+            loop {
+                match tokio::time::timeout(Duration::from_millis(700), stream.read(&mut buf)).await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        if stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
                     }
-                    let _ = stream.flush().await;
                 }
             }
-        }
-    } else if path.contains("/resize") {
-        let _ = stream
-            .write_all(&respond("200 OK", "text/plain", b""))
-            .await;
-    } else if path.contains("/attach") {
-        let _ = stream
+        } else if path.contains("/resize") {
+            let _ = stream
+                .write_all(&respond("200 OK", "text/plain", b""))
+                .await;
+        } else if path.contains("/attach") {
+            let _ = stream
             .write_all(b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nattach-output\n")
             .await;
+            let _ = stream.flush().await;
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+        } else {
+            let _ = stream
+                .write_all(&respond(
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"message":"no such thing"}"#,
+                ))
+                .await;
+        }
         let _ = stream.flush().await;
-        let mut buf = [0u8; 4096];
-        let _ = stream.read(&mut buf).await;
-    } else {
-        let _ = stream
-            .write_all(&respond(
-                "404 Not Found",
-                "application/json",
-                br#"{"message":"no such thing"}"#,
-            ))
-            .await;
+        if path.contains("/events") || path.contains("/attach") || path.contains("/start") {
+            return;
+        }
     }
-    let _ = stream.flush().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +330,21 @@ async fn docker_client_honors_request_timeout() {
     let version = client.get_version().await.unwrap();
     assert_eq!(version.version, "29.0.0");
     assert_eq!(client.get_data_root().await.unwrap(), "/tmp");
+}
+
+#[tokio::test]
+async fn docker_client_reuses_pooled_connection() {
+    // Go's http.Transport pools idle Docker connections; sequential
+    // requests must not each dial a fresh unix connection.
+    let (sock, _task, count) = fake_docker_counted();
+    let client = Client::new(Endpoint::Unix(sock.clone()), sock.clone(), 30)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        client.ping().await.unwrap();
+    }
+    client.get_version().await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
