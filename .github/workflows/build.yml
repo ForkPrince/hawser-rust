@@ -107,9 +107,8 @@ jobs:
           gh release view latest >/dev/null 2>&1 || \
             gh release create latest \
               --title "Development build" \
-              --notes "Rolling build from the main branch." \
-              --prerelease
-          gh release edit latest --prerelease
+              --notes "Rolling build from the main branch."
+          gh release edit latest --prerelease=false
           gh release upload latest dist/* --clobber
 
   docker:

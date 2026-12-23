@@ -36,4 +36,4 @@ hawser_user: "root"
 hawser_group: "docker"
 
 # GitHub repository for downloads
-hawser_github_repo: "Finsys/hawser"
+hawser_github_repo: "ForkPrince/hawser-rust"

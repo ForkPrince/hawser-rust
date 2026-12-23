@@ -1,6 +1,6 @@
 [Unit]
 Description=Hawser - Remote Docker Agent for Dockhand
-Documentation=https://github.com/Finsys/hawser
+Documentation=https://github.com/ForkPrince/hawser-rust
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service

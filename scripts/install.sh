@@ -2,10 +2,10 @@
 set -e
 
 # Hawser Installation Script
-# Usage: curl -fsSL https://raw.githubusercontent.com/ForkPrince/hawser/main/scripts/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/ForkPrince/hawser-rust/main/scripts/install.sh | bash
 
 VERSION="${HAWSER_VERSION:-latest}"
-REPO="${HAWSER_REPO:-ForkPrince/hawser}"
+REPO="${HAWSER_REPO:-ForkPrince/hawser-rust}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 CONFIG_DIR="/etc/hawser"
 
@@ -110,7 +110,7 @@ if [ ! -f "$CONFIG_DIR/config" ]; then
     echo "Creating default config file..."
     sudo tee "$CONFIG_DIR/config" > /dev/null << EOF
 # Hawser Configuration
-# See https://github.com/ForkPrince/hawser for documentation
+# See https://github.com/ForkPrince/hawser-rust for documentation
 
 # Container socket path (${CONTAINER_RUNTIME})
 DOCKER_SOCKET=${DOCKER_SOCKET}
@@ -154,7 +154,7 @@ if command -v systemctl &> /dev/null; then
     sudo tee /etc/systemd/system/hawser.service > /dev/null << EOF
 [Unit]
 Description=Hawser - Remote Docker Agent for Dockhand
-Documentation=https://github.com/ForkPrince/hawser
+Documentation=https://github.com/ForkPrince/hawser-rust
 After=network-online.target ${RUNTIME_UNIT}
 Wants=network-online.target ${RUNTIME_UNIT}
 Requires=${RUNTIME_UNIT}

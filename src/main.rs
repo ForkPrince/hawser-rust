@@ -151,7 +151,7 @@ fn print_help() {
     println!("  TOKEN=your-token \\");
     println!("  hawser");
     println!();
-    println!("For more information, visit: https://github.com/Finsys/hawser");
+    println!("For more information, visit: https://github.com/ForkPrince/hawser-rust");
 }
 
 fn main() {

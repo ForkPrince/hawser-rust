@@ -1,6 +1,6 @@
 # Ansible Role: Hawser
 
-Installs and configures [Hawser](https://github.com/Finsys/hawser) — the remote Docker agent for [Dockhand](https://dockhand.io).
+Installs and configures [Hawser](https://github.com/ForkPrince/hawser-rust) — the remote Docker agent for [Dockhand](https://dockhand.io).
 
 ## Requirements
 
@@ -15,7 +15,7 @@ Installs and configures [Hawser](https://github.com/Finsys/hawser) — the remot
 ansible-galaxy install finsys.hawser
 
 # From Git
-ansible-galaxy install git+https://github.com/Finsys/hawser.git,,hawser
+ansible-galaxy install git+https://github.com/ForkPrince/hawser-rust.git,,hawser
 ```
 
 Or clone into your `roles/` directory.
