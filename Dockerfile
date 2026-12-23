@@ -10,16 +10,28 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /src
 
-# Cache dependencies first
+# Cache dependencies first with a dummy crate. The dummy sources MUST be
+# removed before the real build: COPY preserves the checkout mtimes of
+# the real sources, which are older than the dummy build artifacts, so
+# Cargo otherwise considers the dummy `fn main() {}` binary fresh and
+# ships it (container exits 0 immediately, no logs).
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs \
-    && cargo build --release --locked 2>/dev/null || true
+    && cargo build --release --locked 2>/dev/null || true \
+    && rm -rf src target/release/hawser target/release/deps/libhawser* \
+       target/release/deps/hawser-* target/release/.fingerprint/hawser-*
 
 COPY . .
 ARG HAWSER_VERSION=dev
 ARG HAWSER_COMMIT=unknown
 ENV HAWSER_VERSION=${HAWSER_VERSION} HAWSER_COMMIT=${HAWSER_COMMIT}
-RUN cargo build --release --locked && cp target/release/hawser /hawser
+# Touch the crate roots so Cargo cannot reuse any stale fingerprint, then
+# smoke-check the binary so a dummy/empty build fails the image build
+# instead of shipping.
+RUN touch src/main.rs src/lib.rs \
+    && cargo build --release --locked \
+    && cp target/release/hawser /hawser \
+    && /hawser --version | grep -q '^hawser version '
 
 # -----------------------------------------------------------------------------
 # Stage 2: OS Generator (Alpine + apko tool) - identical to the Go image
