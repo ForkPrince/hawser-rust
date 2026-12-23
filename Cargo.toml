@@ -1,0 +1,41 @@
+[package]
+name = "hawser"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Remote Docker agent for Dockhand (Rust rewrite of Finsys/hawser)"
+rust-version = "1.85"
+
+[[bin]]
+name = "hawser"
+path = "src/main.rs"
+
+[lib]
+name = "hawser"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "process", "signal", "io-util", "sync", "macros", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+base64 = "0.22"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.28"
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+base64 = "0.22"
+futures-util = "0.3"
+tokio-tungstenite = "0.28"
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
