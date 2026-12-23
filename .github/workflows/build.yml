@@ -102,6 +102,7 @@ jobs:
       - name: Publish rolling "latest" release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release view latest >/dev/null 2>&1 || \
             gh release create latest \
@@ -118,13 +119,18 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      REGISTRY: ghcr.io
     steps:
       - uses: actions/checkout@v4
+      - name: Extract Name
+        id: lowercase
+        run: echo "repo=$(echo ${{ github.repository }} | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push
@@ -137,5 +143,5 @@ jobs:
             HAWSER_VERSION=dev
             HAWSER_COMMIT=${{ github.sha }}
           tags: |
-            ghcr.io/forkprince/hawser:latest
-            ghcr.io/forkprince/hawser:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}:latest
+            ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}:${{ github.sha }}
