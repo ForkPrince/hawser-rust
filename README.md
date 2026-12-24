@@ -7,10 +7,20 @@ It is a Rust rewrite of the Go agent [Finsys/hawser](https://github.com/Finsys/h
 
 ## Modes
 
-- **Edge mode.** Set `DOCKHAND_SERVER_URL` and `TOKEN`. The agent connects outbound to Dockhand over WebSocket (`ws://` or `wss://`) and serves Docker API requests, logs and events, exec/attach sessions, compose operations and host metrics. It reconnects automatically with backoff. A health endpoint stays on `BIND_ADDRESS:PORT` at `/_hawser/health`.
+- **Edge mode.** Set `DOCKHAND_SERVER_URL` and `TOKEN`. The agent connects outbound to Dockhand over WebSocket (`ws://` or `wss://`) and handles Docker API requests, logs and events, exec/attach sessions, compose operations and host metrics. It reconnects automatically with backoff. A health endpoint stays on `BIND_ADDRESS:PORT` at `/_hawser/health`.
 - **Standard mode.** Leave `DOCKHAND_SERVER_URL` unset. The agent listens on `BIND_ADDRESS:PORT` (default `0.0.0.0:2376`) and proxies the Docker API. When `TOKEN` is set, clients must send it in the `X-Hawser-Token` header. Extra endpoints: `/_hawser/health` (no auth), `/_hawser/info` and `/_hawser/compose`.
 
-`hawser standard` is accepted for compatibility. The mode is chosen by environment.
+`hawser standard` is accepted for compatibility. Which mode runs depends on `DOCKHAND_SERVER_URL`.
+
+## Install
+
+Run the [install script](scripts/install.sh):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ForkPrince/hawser-rust/main/scripts/install.sh | bash
+```
+
+It downloads the binary for your OS/architecture, writes `/etc/hawser/config` and installs a systemd or OpenRC service. Set `HAWSER_VERSION=vX.Y.Z` to install a tagged release instead of the latest build.
 
 ## Run
 
@@ -26,11 +36,11 @@ TOKEN=your-token ./hawser
 ./hawser --version
 ```
 
-An install script and systemd unit are in `scripts/`. The `Dockerfile` packages the binary with the docker CLI, compose, git and wget. An Ansible role is in `ansible/`.
+The systemd unit is in `scripts/`. The `Dockerfile` packages the binary with the docker CLI, compose, git and wget. An Ansible role is in `ansible/`.
 
 ## Configuration
 
-All configuration is via environment variables.
+Configure Hawser with environment variables.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -48,7 +58,7 @@ All configuration is via environment variables.
 | `STACKS_DIR` | `/data/stacks` | Directory for compose stack files |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
-Timeout, reconnect and agent identity settings (`AGENT_ID`, `AGENT_NAME`, `HEARTBEAT_INTERVAL`, `REQUEST_TIMEOUT`, `COMPOSE_TIMEOUT`, `RECONNECT_DELAY`, `MAX_RECONNECT_DELAY`, `WELCOME_TIMEOUT`, `MAX_MESSAGE_SIZE_MB`, `COMPOSE_SYSTEMD_UNITS`, `SKIP_DF_COLLECTION`) have sensible defaults and rarely need changing.
+Timeout, reconnect and agent identity settings (`AGENT_ID`, `AGENT_NAME`, `HEARTBEAT_INTERVAL`, `REQUEST_TIMEOUT`, `COMPOSE_TIMEOUT`, `RECONNECT_DELAY`, `MAX_RECONNECT_DELAY`, `WELCOME_TIMEOUT`, `MAX_MESSAGE_SIZE_MB`, `COMPOSE_SYSTEMD_UNITS`, `SKIP_DF_COLLECTION`) have defaults you rarely need to change.
 
 Socket auto-detection checks, in order: `/var/run/docker.sock`, `~/.docker/run/docker.sock`, `~/.orbstack/run/docker.sock`, `/run/docker.sock`, `/run/podman/podman.sock` and `$XDG_RUNTIME_DIR/podman/podman.sock`.
 
