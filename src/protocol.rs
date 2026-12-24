@@ -92,7 +92,7 @@ impl HelloMessage {
 pub struct WelcomeMessage {
     #[serde(rename = "type")]
     pub msg_type: String,
-    #[serde(rename = "environmentId")]
+    #[serde(rename = "environmentId", default)]
     pub environment_id: i64,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub message: String,
@@ -119,6 +119,7 @@ pub struct RequestMessage {
     pub body: Option<Box<serde_json::value::RawValue>>,
     #[serde(rename = "isBinary", skip_serializing_if = "is_false", default)]
     pub is_binary: bool,
+    #[serde(default)]
     pub streaming: bool,
 }
 
@@ -357,6 +358,7 @@ impl ContainerEventMessage {
 pub struct PingMessage {
     #[serde(rename = "type")]
     pub msg_type: String,
+    #[serde(default)]
     pub timestamp: i64,
 }
 
@@ -373,6 +375,7 @@ impl PingMessage {
 pub struct PongMessage {
     #[serde(rename = "type")]
     pub msg_type: String,
+    #[serde(default)]
     pub timestamp: i64,
 }
 
@@ -424,9 +427,13 @@ pub struct ExecStartMessage {
     pub exec_id: String,
     #[serde(rename = "containerId")]
     pub container_id: String,
+    #[serde(default)]
     pub cmd: String,
+    #[serde(default)]
     pub user: String,
+    #[serde(default)]
     pub cols: i64,
+    #[serde(default)]
     pub rows: i64,
     #[serde(skip_serializing_if = "is_false", default)]
     pub attach: bool,
@@ -456,6 +463,7 @@ pub struct ExecInputMessage {
     #[serde(rename = "execId")]
     pub exec_id: String,
     /// Base64-encoded input data.
+    #[serde(default)]
     pub data: String,
 }
 
@@ -485,7 +493,9 @@ pub struct ExecResizeMessage {
     pub msg_type: String,
     #[serde(rename = "execId")]
     pub exec_id: String,
+    #[serde(default)]
     pub cols: i64,
+    #[serde(default)]
     pub rows: i64,
 }
 
@@ -588,6 +598,14 @@ mod tests {
         .unwrap();
         assert_eq!(back.data, b"hello");
         assert_eq!(back.stream, "stdout");
+    }
+
+    #[test]
+    fn welcome_without_environment_id() {
+        // Dockhand omits environmentId; Go zero-fills it.
+        let w: WelcomeMessage =
+            serde_json::from_str(r#"{"type":"welcome","message":"ok"}"#).unwrap();
+        assert_eq!(w.environment_id, 0);
     }
 
     #[test]
