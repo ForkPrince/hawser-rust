@@ -919,7 +919,15 @@ pub async fn send_request(
         !k.eq_ignore_ascii_case("Content-Length") && !k.eq_ignore_ascii_case("Transfer-Encoding")
     });
     match &body {
-        RequestBody::Empty => {}
+        RequestBody::Empty => {
+            // Go's transport sends Content-Length: 0 for POST/PUT/PATCH
+            // with no body; some Docker-compatible daemons/proxies
+            // (Podman, socket proxies) reject or hang on its absence,
+            // which breaks e.g. image-create update pulls.
+            if matches!(method, "POST" | "PUT" | "PATCH") {
+                header_add(&mut hdrs, "Content-Length", "0");
+            }
+        }
         RequestBody::Bytes(b) => {
             header_add(&mut hdrs, "Content-Length", &b.len().to_string());
         }

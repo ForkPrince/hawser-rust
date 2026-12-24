@@ -109,11 +109,27 @@ pub struct RequestMessage {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub headers: Option<BTreeMap<String, String>>,
     /// Raw JSON body, preserved byte-for-byte like Go's `json.RawMessage`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    /// Custom deserialize so an explicit `null` body is kept (Go forwards
+    /// the literal `null` to Docker) instead of collapsing to None.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_raw_body"
+    )]
     pub body: Option<Box<serde_json::value::RawValue>>,
     #[serde(rename = "isBinary", skip_serializing_if = "is_false", default)]
     pub is_binary: bool,
     pub streaming: bool,
+}
+
+fn deserialize_raw_body<'de, D>(
+    deserializer: D,
+) -> Result<Option<Box<serde_json::value::RawValue>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    Ok(Some(raw))
 }
 
 fn is_false(b: &bool) -> bool {
@@ -583,6 +599,11 @@ mod tests {
         assert_eq!(req.body.unwrap().get(), r#"{"a": 1}"#);
         assert!(!req.is_binary);
         assert!(req.headers.is_none());
+        let req: RequestMessage = serde_json::from_str(
+            r#"{"type":"request","requestId":"r","method":"POST","path":"/x","body":null,"streaming":false}"#,
+        )
+        .unwrap();
+        assert_eq!(req.body.unwrap().get(), "null");
     }
 
     #[test]
